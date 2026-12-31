@@ -58,7 +58,7 @@ When you build some C++ program, you have to first check the kind of build syste
 ## References
 
 - [Git remote branches](https://git-scm.com/book/en/v2/Git-Branching-Remote-Branches)
-`,h=`---
+`,d=`---
 title: Adding a FRM parser to MariaDB 
 date: 2025-06-23
 description: A GSoC project 
@@ -97,7 +97,7 @@ Currently when MariaDB starts we have
 - [CFI directives](https://sourceware.org/binutils/docs/as/CFI-directives.html)
 - [Configuration option](https://mariadb.com/kb/en/configuring-mariadb-with-option-files/)
 - [Understanding MySQL internals](https://www.amazon.in/Understanding-MySQL-Internals-Sasha-Pachev/dp/0596009577)
-`,d=`---
+`,h=`---
 title: Building and Running MariaDB on Macbook
 date: 2025-02-02
 description: letting out the Seal in M-series (sea-ries XD)
@@ -360,7 +360,7 @@ SELECT * FROM test;
 - [CFI directives](https://sourceware.org/binutils/docs/as/CFI-directives.html)
 - [Configuration option](https://mariadb.com/kb/en/configuring-mariadb-with-option-files/)
 - [Understanding MySQL internals](https://www.amazon.in/Understanding-MySQL-Internals-Sasha-Pachev/dp/0596009577)
-`,c=`---
+`,c='---\ntitle: Supporting UTF-16/32 in ClickHouse\ndate: 2026-12-31\ndescription: A year-long ClickHouse PR to support UTF-16/32 files, and the 6 sneaky buffer, streaming, and accounting bugs along the way\nvisible: true\ntags: database, clickhouse, cpp\n---\n\n> *AI disclosure: This post is AI-assisted. The narrative, learnings, and edits are my own; the technical breakdowns, Mermaid diagrams, and PR issue summaries were drafted and polished with AI.*\n\nI picked [this issue](https://github.com/ClickHouse/ClickHouse/issues/6476) after my PR for adding `conv` function was merged in ClickHouse. \nI was really excited to continue the journey of contribution in ClickHouse.\nLittle did I know that it will take me more than a year to bring it to closure.\nToday my [PR](https://github.com/ClickHouse/ClickHouse/pull/89360) is merged in the codebase and I thought I will write about the process and what I learnt during this journey.\n\n\n# Issue detail\n\nThis was a Github issue created by Alexey Milovidov himself to add support for UTF-16 in ClickHouse.\nIf you ever tried to use a CSV/TSV file with an encoding other than UTF-8 in ClickHouse, you would see something like the following:\n\n![error-on-utf-16-use (ClickHouse failing to parse a UTF-16 encoded CSV file)](https://res.cloudinary.com/ddq6sqvno/image/upload/v1798379836/WhatsApp_Image_2026-12-27_at_19.25.47_pskfrg.jpg)\n\nIt is a nice feature to have so people can load files encoded in something other than UTF-8 without converting them first at their end.\n\n\n## Aside on Unicode\n\nBefore going into the approach and implementation, I want to briefly gloss over Unicode and its significance.\n\nFor the full picture, refer to Joel Spolsky\'s classic blog post: [The Absolute Minimum Every Software Developer Absolutely, Positively Needs To Know About Unicode](https://www.joelonsoftware.com/2003/10/01/the-absolute-minimum-every-software-developer-absolutely-positively-needs-to-know-about-unicode/).\n\nUnicode assigns a unique number to every character. That number is called a `codepoint`, written as `U+XXXX` in hexadecimal.\n\nThere is one Unicode standard, but multiple ways to encode those codepoints into bytes: `UTF-8`, `UTF-16`, and `UTF-32`.\n\nFor plain ASCII characters(128 characters), the bytes look very similar. Take `A` (`U+0041`):\n- UTF-8: `0x41` (1 byte)\n- UTF-16: `0x0041` (2 bytes)\n- UTF-32: `0x00000041` (4 bytes)\n\nFor characters outside ASCII limit we see less zeroes in encoding. For example: take `é` (`U+00E9`):\n- UTF-8: `0xC3 0xA9` (2 bytes, using UTF-8\'s variable-length bit prefixes)\n- UTF-16: `0x00E9` (2 bytes)\n- UTF-32: `0x000000E9` (4 bytes)\n\nWhen a database (or any program reading text files) receives a file, it needs a way to know which encoding and byte order(or endianness) the file uses to correctly parse it.\n\nThat is what a **Byte Order Mark** (**BOM**) is for. It is simply the character `U+FEFF` placed at the start of a file, and its raw bytes tell you both the encoding and endianness:\n\n- **UTF-8:** doesn\'t really need a BOM since byte order doesn\'t apply(it\'s just a single byte :p ),\n though an optional `0xEF 0xBB 0xBF` BOM shows up in the wild (for example, in files exported by Excel).\n- **UTF-16:** `0xFF 0xFE` for Little Endian (LSB first, `UTF-16LE`), and `0xFE 0xFF` for Big Endian (MSB first, `UTF-16BE`).\n- **UTF-32:** `0xFF 0xFE 0x00 0x00` for Little Endian (`UTF-32LE`), and `0x00 0x00 0xFE 0xFF` for Big Endian (`UTF-32BE`).\n\nSo altogether, we have these encodings possible in Unicode for a file: `UTF-8`, `UTF-16LE`, `UTF-16BE`, `UTF-32LE`, and `UTF-32BE`.\n\nOne more thing with UTF-16 is that a single 16-bit unit can only hold values from `0x0000` to `0xFFFF` (65,536 values),\nwhile Unicode has more than 1 million codepoints. So, to fix this we have something known as **surrogate pairs**. It is a reserved range of `0xD800-0xDFFF` \nwhere two 16-bit code units denote one codepoint (high surrogate is from `0xD800-0xDBFF` range while low surrogate is from `0xDC00-0xDFFF`). \nEmojis are some of the characters which are outside typical UTF-16 range.\nUTF-8 avoids this with variable-length [1–4 byte sequences](https://www.youtube.com/watch?v=MijmeoH9LT4&t=1s), and UTF-32 avoids it by giving every codepoint a full 32 bits.\n\nYou can reconstruct the actual codepoint with:\n\n```text\n0x10000 + ((high_surrogate & 0x3FF) << 10) + (low_surrogate & 0x3FF)\n```\n\nFor example, `😀` (`U+1F600`) is stored in UTF-16 as `0xD83D` followed by `0xDE00`, which gives `0x10000 + (0x3D << 10) + 0x200 = 0x1F600`.\n\nWe saw how Unicode is represented in files but how does ClickHouse read them is something we should familiarize with before moving to seeing the fix.\n\n\n## How files are read in ClickHouse\n\nAny file when you pass in a query like following:\n\n```sql\nSELECT * FROM file(\'csv_with_utf8-bom.csv\', CSVWithNames) ORDER BY id\n```\ngoes through 2 passes. One is for inferring the schema and second is for reading\nthe input data.\n\nThere are three main pieces involved when ClickHouse reads a text file:\n- `ReadBuffer`\n   ClickHouse\'s replacement for `std::istream`. It uses optimization like SIMD to make stream ingestion fast. Examples include `PeekableReadBuffer`, `ParallelReadBuffer`\n- `FormatFactory`\n   Factory pattern inside ClickHouse wherein there are different implementations for various file formats like `CSV`, `TSV`, etc. \n- `ISchemaReader` / `IInputFormat` depending on which pass(inferring schema or reading data) ClickHouse is at. `ISchemaReader` infers column names and types when you don\'t specify a schema, and `IInputFormat` produces `Chunk`.\n\n> `Chunk` is columnar batch of rows which flows between stages of query execution pipeline\n\nContinuing the above SQL example. Let\'s say that the file contains \n`\\xEF\\xBB\\xBFid,name\\n1,Alice\\n2,Bob\\n`.\n\nBefore my fix for detection of UTF-16/32, Data was loaded in memory by following:\n\n1. **Schema inference:** Since no schema was given, `StorageFile` opens the file and asks `FormatFactory::getSchemaReader` for a `CSVSchemaReader`. You can see code to understand why directly `CSVSchemaReader` but TLDR; code also checks extensions. \nIt calls `skipBOMIfExists` to strip the 3-byte UTF-8 BOM (`\\xEF\\xBB\\xBF`) because we saw above already that `UTF-8` doesn\'t really need BOM, reads the header `id, name`, and samples the rows to guess column types.\nIt returns the inferred `ColumnsDescription` in memory (and also saves it to `SchemaCache` so future queries on the same unchanged file can skip this pass).\n2. **Reading data:** Next, `StorageFile` builds the read plan using that in-memory schema, opens a fresh file buffer, wraps it in a `PeekableReadBuffer`, and asks `FormatFactory::getInputImpl` for a `CSVRowInputFormat`.\nThat calls `skipBOMIfExists` again, reads the header row to map columns, and parses `1,Alice` and `2,Bob` into chunks for `ORDER BY id`.\n\nSo the pipeline looks like this:\n\n```mermaid\nflowchart LR\n    subgraph P1["Pass 1: Schema Inference"]\n        F1["ReadBufferFromFile"] --> SR["CSVSchemaReader (skipBOMIfExists)"]\n        SR --> CD["ColumnsDescription"]\n        CD -.->|"cached for future queries"| SC["SchemaCache"]\n    end\n\n    subgraph P2["Pass 2: Reading Data"]\n        F2["ReadBufferFromFile"] --> PB["PeekableReadBuffer"]\n        PB --> IF["CSVRowInputFormat (skipBOMIfExists)"]\n        IF --> CH["Chunks → ORDER BY id"]\n    end\n\n    CD -->|"in-memory metadata → format_header"| IF\n```\n\nIf the file was UTF-8 (with or without a BOM), everything worked.\n If it was UTF-16 or UTF-32, `skipBOMIfExists` didn\'t match `\\xEF\\xBB\\xBF`, and the CSV parser tried to read raw bytes like `0xFF 0xFE 0x69 0x00 ...` straight as column names and values which resulted in error.\n\n\n# Approach\n\nInstead of putting the logic of identifying BOM in every text parser (`CSV`, `TSV`, `JSONEachRow`, `CustomSeparated`, etc.),\nI pushed encoding detection and conversion down into a new `ReadBuffer` wrapper called `UTFConvertingReadBuffer`,\nwired up centrally in `FormatFactory`.\nThis was also the approach Alexey Milovidov suggested on the original issue [here](https://github.com/ClickHouse/ClickHouse/issues/6476#issuecomment-1114234755).\n\nI introduced a setting to enable or disable UTF BOM detection, `input_format_detect_utf_bom` which is enabled by default and the pipeline becomes:\n\n```mermaid\nflowchart LR\n    subgraph P1["Pass 1: Schema Inference"]\n        F1["ReadBufferFromFile"] --> U1["UTFConvertingReadBuffer"] --> SR["CSVSchemaReader"]\n        SR --> CD["ColumnsDescription"]\n    end\n\n    subgraph P2["Pass 2: Reading Data"]\n        F2["ReadBufferFromFile"] --> U2["UTFConvertingReadBuffer"] --> PB["PeekableReadBuffer"] --> IF["CSVRowInputFormat"]\n    end\n\n    CD -->|"in-memory metadata → format_header"| IF\n```\n\nThe parsers themselves don\'t even have to know the input wasn\'t UTF-8.\n\n## How `UTFConvertingReadBuffer` works\n\nOn the very first read (`nextImpl`), `UTFConvertingReadBuffer` calls `detectBOM` to peek at up to the first 4 bytes.\n\nIt only looks for UTF-16 and UTF-32 BOM prefixes (`0xFF`, `0xFE`, `0x00`).\nFor a normal ASCII file starting with `\'i\'` or a UTF-8 file with a BOM starting with `0xEF`,\nit stops on the very first byte, rewinds it, switches to `Encoding::UTF8`, and passes the underlying `working_buffer` straight through with zero copying.\nThat also means `skipBOMIfExists` keeps handling the UTF-8 BOM `\\xEF\\xBB\\xBF` at the format layer exactly like before.\n\nWhen checking multi-byte BOMs, UTF-32 has to be checked before UTF-16 because `UTF-32LE` (`FF FE 00 00`) starts with the same two bytes as `UTF-16LE` (`FF FE`).\n\nFor UTF-16 and UTF-32 files, it decodes chunks on the fly into an internal UTF-8 buffer,\n one code unit or codepoint at a time.\n If a surrogate pair or a multi-byte code unit gets cut off at the end of a buffer, it saves the leftover state in `pending_high_surrogate` or `pending_bytes` and finishes it on the next read.\nInvalid byte sequences are controlled by a second setting, `input_format_utf_replace_invalid_sequences` (default `true`, which replaces them with `U+FFFD`).\n\n## Central wiring in `FormatFactory`\n\nAlso this BOM detection shouldn\'t be implemented for all Parsers,\n so I put field inside each parser if whether to detect BOM or not in this File format.\nBinary formats must not opt in because random binary data can easily start with bytes that look like a BOM.\nBoth `FormatFactory::getSchemaReader` and `FormatFactory::getInputImpl` simply check `creators.is_text_input && format_settings.detect_utf_bom`.\n\n\nWith explicit marking, this covers `CSV`, `TSV`, `CustomSeparated`, and the `JSON` family, along with `TSKV`, `LineAsString`, `Regexp`, `Template`, `TemplateIgnoreSpaces`, `MySQLDump`, `Form`, `HiveText`, `Freeform`, and `GeoJSON`.\n\n## An example of how it works now\n\nTake a `UTF-16LE` CSV file created in Python:\n\n```python\ncsv_content = "id,name\\n1,Alice\\n2,Bob"\nwith open("csv_with_utf16le-bom.csv", "wb") as f:\n    f.write(b"\\xff\\xfe" + csv_content.encode("utf-16-le"))\n```\n\nIts first bytes on disk are:\n\n```text\nFF FE 69 00 64 00 2C 00 6E 00 61 00 6D 00 65 00 0A 00 ...\n```\n\nNow run:\n\n```sql\nSELECT * FROM file(\'csv_with_utf16le-bom.csv\', CSVWithNames) ORDER BY id;\n```\n\n1. `FormatFactory::getSchemaReader` wraps the file buffer in `UTFConvertingReadBuffer`.\n2. `detectBOM` reads `FF FE 69 00` (it peeks up to 4 bytes up front to rule out UTF-32 first), recognizes `UTF-16LE`, saves the extra `69 00` in `pending_bytes`, and switches to `Encoding::UTF16_LE`.\n3. `convertFromUTF16` turns the stream into UTF-8: `id,name\\n1,Alice\\n2,Bob`.\n4. `CSVSchemaReader` sees plain UTF-8 and infers `(id, name)`.\n5. On the data pass, `FormatFactory::getInputImpl` wraps the fresh buffer the same way, `CSVRowInputFormat` parses the rows as usual, and `ORDER BY id` returns:\n\n```text\n1	Alice\n2	Bob\n```\n\nAnd if you run the exact same query on `csv_with_utf8-bom.csv`, `detectBOM` sees `0xEF`,\nstops immediately, rewinds 1 byte, hands back the original buffer zero-copy, and `skipBOMIfExists` strips `\\xEF\\xBB\\xBF`.\nUTF-8 pays basically no overhead.\n\n\n# Issues\n\nAlthough the approach was clear from the start, it took me more than a year to\nget my PR merged. There were so many intricacies which only crept up when I ran the\ntest suite and faced failures because of my implementation.\nHere are some of them:\n\n1. **Double-wrapping and `PeekableReadBuffer` rollback bugs (async inserts)**\n   Some formats (`CSVRowInputFormat`, `CustomSeparatedRowInputFormat`, `TabSeparatedRowInputFormat`, `RegexpRowInputFormat`, `TemplateRowInputFormat`, `FreeformRowInputFormat`, etc.) \n   can have `setReadBuffer` called again after construction,\n   for example during async inserts. When both `FormatFactory` and `setReadBuffer` wrapped the buffer, you ended up with a stack like:\n\n   ```text\n   PeekableReadBuffer -> UTFConvertingReadBuffer -> UTFConvertingReadBuffer -> file\n   ```\n\n   That outer wrapper started at a non-zero offset,\n   which exposed an offset calculation bug in `PeekableReadBuffer::rollbackToCheckpoint` and triggered `CANNOT_PARSE_INPUT_ASSERTION_FAILED`.\n   The fix was to guard wrapping with `!typeid_cast<UTFConvertingReadBuffer *>(&in_)` inside `IInputFormat::wrapReadBufferForBOMIfNeeded` and have those formats call `setReadBufferWithoutBOMWrapping` right after wrapping.\n\n2. **Format auto-detection rejects NUL bytes**\n   `0x00` is also called `NUL` byte. \n   When you don\'t specify a format (`SELECT * FROM file(\'data.csv\')`), \n   `readSchemaFromFormatImpl` scans the start of the file for `0x00` bytes so that it doesn\'t mistake a binary file for CSV or TSV.\n   The catch is that plain ASCII text encoded in UTF-16 or UTF-32 is full of `0x00` bytes (`\'i\'` is `69 00`).\n   In `ReadSchemaUtils.cpp`, if a file contains NUL bytes and starts with a UTF-16 or UTF-32 BOM,\n   we now run the NUL byte check on the decoded UTF-8 prefix instead. Binary files still get rejected, and UTF-16/32 auto-detection works.\n\n3. **Byte-count and `read_bytes` accounting across decoded buffers**\n   Schema inference enforces `input_format_max_bytes_to_read_for_schema_inference` using `in.count()`, and query metrics and quotas track `read_bytes`.\n   Once `UTFConvertingReadBuffer` decodes a whole chunk at once,\n   its `count()` reflects UTF-8 output bytes,\n   while the underlying file buffer has already moved ahead of what the parser actually consumed.\n\n   To see why, imagine a `UTF-16LE` file with a 2-byte BOM followed by 100 bytes of ASCII text (50 characters).\n   `UTFConvertingReadBuffer` decodes all 100 source bytes into 50 UTF-8 bytes.\n   If the parser has only consumed 10 of those 50 UTF-8 bytes (20% of the chunk), reporting 10 bytes undercounts the file, and reporting 102 bytes overcounts it.\n\n   Fixing this took a few pieces:\n   - `UTFConvertingReadBuffer::getConvertedSourceOffset` linearly interpolates the source offset inside `[converted_source_begin, converted_source_end]`,\n   charging the 2-byte or 4-byte BOM (`converted_source_skip`) with the first consumed byte.\n   In the example above, reading 10 of 50 UTF-8 bytes estimates `2 + (10 / 50) * 100 = 22` source bytes.\n   - In `WithFileSize.cpp`, `getDataOffsetMaybeCompressed` checks the cursor of an outer `PeekableReadBuffer` when it sits on top of a `UTFConvertingReadBuffer` (because reads through `PeekableReadBuffer` don\'t advance the inner buffer\'s cursor).\n   At the same time, `canUseDirectCountForDataOffset` keeps plain UTF-8 passthrough on the fast `in.count()` path without doing per-row `dynamic_cast`s.\n   - In `IRowInputFormat::read`, `offset_before_prefix` is saved before `readPrefix` so header and prefix bytes (plus any read-ahead consumed while decoding them) are counted in the first chunk\'s `read_bytes`.\n\n4. **Streaming inserts must not block**\n   During HTTP streaming inserts with `input_format_connection_handling`,\n   rows that have already arrived need to be flushed before a timeout hits.\n   Early on, `convertFromUTF16` and `convertFromUTF32` kept trying to pull the next code unit even after they already had decoded bytes ready.\n   Returning early as soon as some output is produced and the next complete code unit isn\'t immediately available fixed those timeout flushes.\n\n5. **Safe rewinding when peeking hits EOF or a buffer boundary**\n   In `detectBOM`, rewinding with `impl->position() -= bytes_read` only works when all peeked bytes came from the same `working_buffer`.\n   If peeking triggered a buffer refill or hit EOF, stepping backward would move past `working_buffer.begin`.\n   Tracking `can_rewind_in_impl` and falling back to `pending_bytes` made tiny and short files safe.\n\n6. **Windows macro clashes**\n   Near the end, classic platform quirks showed up too: constant names like `HIGH_SURROGATE_START` collided with macros in `winnls.h` on Windows, so they got renamed with a `UTF16_` prefix.\n\n# Closing thoughts\n\nThis particular PR took me more than a year to get it merged. In the process, I learnt a lot about encodings and how those should be handled, ClickHouse\'s handling of different files, and asynchronous insertions in ClickHouse. It also kind of\nmade me think that this is the second time that I am working on a\nparsing related issue in a database, first was reading\n`frm` files in `MariaDB` and now this. Also not to\nforget I also had some feature fix at my organization\nrelated to parsing.\nI think universe is trying to tell me something XD.\n\nAnyways, Happy New Year. Hopefully 2027 will be a bit more optimistic than 2026. We have begun to understand and realize the capability of agents, 2027 will be when they will become more accessible. \n> While I was writing this, I learnt that there is some Vuln in UTF-7 parsing in glibc which can grant root access, That is scary. AI is exposing issues like these a lot. Hopefully 2027 will be kinder to us.\n\nTo many more contributions...\n\n>  hp77\n\n---\n\n# References\n\n1. [The Absolute Minimum Every Software Developer Absolutely, Positively Needs To Know About Unicode](https://www.joelonsoftware.com/2003/10/01/the-absolute-minimum-every-software-developer-absolutely-positively-needs-to-know-about-unicode/)\n2. https://stackoverflow.com/questions/2223882/whats-the-difference-between-utf-8-and-utf-8-with-bom\n3. https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts\n4. [Numberphile video on UTF-8](https://www.youtube.com/watch?v=MijmeoH9LT4&t=1s)',u=`---
 title: mishap with git rebase, reflog to rescue
 date: 2024-12-10
 description: lesson on Git and what not to do 
@@ -407,7 +407,7 @@ It will show you history of the branches and places it had originated from and h
 ## References
 
 - [Git remote branches](https://git-scm.com/book/en/v2/Git-Branching-Remote-Branches)
-`,u=`---
+`,m=`---
 title: TIL - Git worktree & WCGW even after Server processes request sucessfully
 date: 2025-03-28
 description: Learning more on internals of Git & Web Server 
@@ -485,7 +485,7 @@ Also, Would like to mention that when you change your directory, you might have 
 
 - [Mastering Git](https://www.amazon.in/Mastering-Git-Jakub-Narebski/dp/1783553758)
 - [Git Worktree documentation](https://git-scm.com/docs/git-worktree)
-`,m=`---
+`,g=`---
 title: My GSoC'24 Journey with eunomia-bpf
 date: 2024-07-21
 description: Sharing my experience and learnings from Google Summer of Code 2024 with eunomia-bpf
@@ -538,7 +538,7 @@ Moving forward, I plan to:
 GSoC has been an incredible learning experience. I'm grateful for the opportunity to work with the eunomia-bpf team and contribute to such an innovative project.
 
 Feel free to check out my contributions on [GitHub](https://github.com/eunomia-bpf/bpftime) and reach out if you have any questions about my GSoC experience!
-`,g=`---
+`,p=`---
 title: My GSoC'25 Journey with MariaDB 
 date: 2025-09-01
 description: Sharing my experience and learnings from Google Summer of Code 2025 with MariaDB
@@ -777,7 +777,7 @@ Features that can be supported in coming version of the tool
 
 PR [Link](https://github.com/MariaDB/server/pull/4094)
 
-`,p=`---
+`,f=`---
 title: Index of interesting java bits
 date: 2026-03-13
 description: One liners or links to posts on some interesting facts of Java 
@@ -790,7 +790,7 @@ We misuse it a lot and I have noted some rules which were shared by Stuart Marks
 
 2. Can't use null in collections
 If you do \`.contains(null)\` on some \`Collection\` It will throw a NPE. This is totally opposite to how
-those work in \`guava\` libraries. [Collections which allow null](https://stackoverflow.com/a/62820956/7116645), [Guava author's answer](https://stackoverflow.com/a/67956082/7116645)`,f=`---
+those work in \`guava\` libraries. [Collections which allow null](https://stackoverflow.com/a/62820956/7116645), [Guava author's answer](https://stackoverflow.com/a/67956082/7116645)`,w=`---
 title: India FOSS'25 - A weekend into learning
 date: 2025-09-21
 description: India FOSS is an annual conference where hackers from around India come and share their learnings 
@@ -929,7 +929,7 @@ filling up my to-do list for stuff that I should check out/contribute to.
 
 Really grateful to IndiaFOSS for organizing such a wonderful event. 
 
-`,w=`---
+`,b=`---
 title: Fixing a MacOS script issue in ClickHouse while installing it 
 date: 2025-05-13
 description: how a OS library update can break your DB 
@@ -982,7 +982,7 @@ if you have recently updated the git submodules, then you also need to do this:
 git submodule update --init --recursive
 \`\`\`
 
-`,b="---\ntitle: IntelliJ IDEA shortcuts\ndate: 2025-09-23\ndescription: Some cool shortcuts that I have learnt and am learning\nvisible: true\ntags: tips, technical-writing\n---\n\nIntelliJ is one of my favorite IDE's for Java. I work in a company where most of our codebase is in Java for Backend. We use\nIntelliJ as our IDE. It is really powerful and has some awesome shortcuts that I think one can add in their arsenal, below I am \nsharing couple of which I like a lot\n\n- `Shift + Shift` for Search Anywhere feature. This allows you to search anything in your project, be it in text, code or anywhere\n- `Cmd + Shift + A` for `Find Action`. If you want to do some Action like `Run Test`, `Open Terminal` or any other refactoring task, this command is handy\n- `Cmd + E` for checking out the `Recent Files` and accessing them without going over the project window\n- `Cmd + Shift + E` for switching between different locations of your `Recent Files`\n- `Ctrl + Tab` for directly switching between different files\n\nI like `Vim` keybindings so I have enabled that for my IDE and I navigate java files using that, I really like the comfort of home row key navigation.\n\nYou can also use `Zen Mode` by pressing 'Ctrl + \\`' and then Selecting `5. View Mode` and selecting `Zen Mode` out of it.\n\nWhen you are in Zen Mode, you can use all the above shortcut to search for things without distraction and have things at your fingertip.\n",y=`---
+`,y="---\ntitle: IntelliJ IDEA shortcuts\ndate: 2025-09-23\ndescription: Some cool shortcuts that I have learnt and am learning\nvisible: true\ntags: tips, technical-writing\n---\n\nIntelliJ is one of my favorite IDE's for Java. I work in a company where most of our codebase is in Java for Backend. We use\nIntelliJ as our IDE. It is really powerful and has some awesome shortcuts that I think one can add in their arsenal, below I am \nsharing couple of which I like a lot\n\n- `Shift + Shift` for Search Anywhere feature. This allows you to search anything in your project, be it in text, code or anywhere\n- `Cmd + Shift + A` for `Find Action`. If you want to do some Action like `Run Test`, `Open Terminal` or any other refactoring task, this command is handy\n- `Cmd + E` for checking out the `Recent Files` and accessing them without going over the project window\n- `Cmd + Shift + E` for switching between different locations of your `Recent Files`\n- `Ctrl + Tab` for directly switching between different files\n\nI like `Vim` keybindings so I have enabled that for my IDE and I navigate java files using that, I really like the comfort of home row key navigation.\n\nYou can also use `Zen Mode` by pressing 'Ctrl + \\`' and then Selecting `5. View Mode` and selecting `Zen Mode` out of it.\n\nWhen you are in Zen Mode, you can use all the above shortcut to search for things without distraction and have things at your fingertip.\n",k=`---
 title: KubeCon + CloudNativeCon 2024, New Delhi 
 date: 2024-12-10
 description: Learnings from the first KubeCon in India 
@@ -1022,7 +1022,7 @@ This blog is built with:
 - Hosted on GitHub Pages
 
 Feel free to check out the source code on my GitHub!
-`,k=`---
+`,v=`---
 title: Notes on Competitive Programming
 date: 2026-03-14
 description: Things I found interesting while solving questions on codeforces 
@@ -1316,7 +1316,7 @@ to keep giving out to the community which is teaching us so much. I am grateful 
 
 
 
-`,v=`---
+`,_=`---
 title: Outing near a lakehouse 
 date: 2025-05-13
 description: what I learned about Datawarehouses, Delta-lakes and Lakehouses 
@@ -1366,7 +1366,202 @@ switch your DB, Another issue with DWH is that they are not good in storing unst
 always an ETL(Extract-Transform-Load) step before data is added into these DBs.
 
 Delta Lakes provide one step better clarity and support unstructured or semi-structured data but they also lack the modularity 
-`,_=`---
+`,S=`---
+title: Remote Development Setup for ClickHouse
+date: 2026-09-03
+description: How to set up a cost-effective remote development environment using Hetzner Volumes, VS Code Remote-SSH, and AI tools for massive C++ codebases like ClickHouse.
+visible: false
+tags: cpp, clickhouse, remote-development, hetzner, vscode
+---
+
+# Remote Development Setup for ClickHouse (VS Code + Antigravity CLI)
+
+Setting up a powerful remote server for ClickHouse compilation while using your 8GB local machine for development is an excellent approach. ClickHouse is a massive C++ project, and a 32GB server (like Hetzner CPX41/CX41 or an AX dedicated server) will give you a much faster build experience.
+
+To save money, you can use a **Hetzner Volume** to persistently store your source code, build artifacts, and \`ccache\`. This allows you to completely delete your expensive 32GB compute server when you aren't working, and simply attach the volume to a new server when you resume.
+
+Because Microsoft's official **Remote - SSH** extension is proprietary and sometimes blocked on non-Microsoft IDEs, the best workflow is to use standard VS Code for your editor, and the **Antigravity CLI (\`agy\`)** for your AI pair programmer directly in the remote terminal.
+
+Here is a step-by-step guide to get everything running.
+
+## 1. Provision the Hetzner Server
+1. Create a server on Hetzner (Ubuntu 24.04 LTS is recommended). A cloud instance with 8+ vCPUs and 32GB RAM (e.g., CPX41 or CPX62) is a great choice.
+2. Add your public SSH key to the server during creation so you can log in without a password.
+
+## 2. Set Up a Persistent Volume
+Create a Hetzner Volume (e.g., 50GB-100GB) to store your repository and cache.
+
+1. In the Hetzner Cloud Console, go to **Volumes** and create a new volume. Attach it to your new server.
+2. SSH into your server (\`ssh root@<YOUR_HETZNER_IP>\`).
+3. Format and mount the volume (Hetzner provides the exact commands in their console, but it usually looks like this):
+   \`\`\`bash
+   # Format the volume (ONLY DO THIS THE VERY FIRST TIME!)
+   mkfs.ext4 -F /dev/disk/by-id/scsi-0HC_Volume_1234567
+
+   # Create a mount point and mount it
+   mkdir -p /mnt/dev-volume
+   mount -o discard,defaults /dev/disk/by-id/scsi-0HC_Volume_1234567 /mnt/dev-volume
+
+   # Ensure it mounts automatically on boot (if you pause the server)
+   echo "/dev/disk/by-id/scsi-0HC_Volume_1234567 /mnt/dev-volume ext4 discard,nofail,defaults 0 0" >> /etc/fstab
+   \`\`\`
+4. Create directories for your workspace and ccache:
+   \`\`\`bash
+   mkdir -p /mnt/dev-volume/workspace
+   mkdir -p /mnt/dev-volume/ccache
+   \`\`\`
+
+## 3. Connect via Standard VS Code
+
+1. Open **standard VS Code** on your local 8GB machine.
+2. Install Microsoft's official **Remote - SSH** extension (\`ms-vscode-remote.remote-ssh\`).
+3. Press \`Cmd+Shift+P\` (Mac) or \`Ctrl+Shift+P\` (Windows/Linux) and select **Remote-SSH: Open SSH Configuration File**.
+4. Add your Hetzner server configuration:
+   \`\`\`text
+   Host clickhouse-dev
+       HostName <YOUR_HETZNER_IP>
+       User root # Or your created user (e.g., ubuntu)
+       IdentityFile ~/.ssh/id_ed25519 # Path to your private key
+   \`\`\`
+5. Press \`Cmd+Shift+P\` again, select **Remote-SSH: Connect to Host...**, and choose \`clickhouse-dev\`.
+6. Once connected, open a terminal (\`Ctrl+~\`).
+
+## 4. Install Antigravity CLI on the Server
+To get Antigravity's AI capabilities on your remote codebase, install the Antigravity CLI directly on the Hetzner server! 
+
+In your VS Code terminal (which is running on the remote server):
+\`\`\`bash
+# Install the Antigravity CLI tool globally on the server
+# Start the CLI
+agy
+\`\`\`
+*When you start \`agy\`, it will give you a link to authenticate via your browser. Once authenticated, you have the full AI agent running directly on the 32GB server! You can ask it to read the ClickHouse code, run commands, and write files for you.*
+
+## 5. Clone the Repository (Onto the Volume!)
+Inside the IDE terminal on your server, make sure to clone into your persistent volume:
+
+\`\`\`bash
+cd /mnt/dev-volume/workspace
+
+# Clone the repository with submodules
+git clone --recursive https://github.com/ClickHouse/ClickHouse.git
+cd ClickHouse
+\`\`\`
+
+> [!TIP]
+> Now in your IDE, click **Open Folder** and select the \`/mnt/dev-volume/workspace/ClickHouse\` directory. The editor will reload, and you'll have full IDE features powered by the 32GB server!
+
+## 6. Build ClickHouse
+
+You have two main options for building ClickHouse on the remote server: **Native Compilation** (best developer experience for IDE tooling) or **Docker/Praktika** (easiest to ensure correct dependencies).
+
+### Option A: Native Compilation (Recommended)
+
+This allows IDE extensions like \`clangd\` to easily index the code and provide autocomplete.
+
+1. **Install Prerequisites**:
+   \`\`\`bash
+   sudo apt-get update
+   sudo apt-get install build-essential git cmake ccache python3 ninja-build nasm yasm gawk lsb-release wget software-properties-common gnupg
+   \`\`\`
+
+2. **Install Clang 21+**:
+   \`\`\`bash
+   wget https://apt.llvm.org/llvm.sh
+   chmod +x llvm.sh
+   sudo ./llvm.sh 21
+   \`\`\`
+
+3. **Configure Ccache to use the Volume**:
+   This is critical so your compiled objects survive server deletion.
+   \`\`\`bash
+   export CCACHE_DIR=/mnt/dev-volume/ccache
+   # Add this to your bashrc so it's always set
+   echo "export CCACHE_DIR=/mnt/dev-volume/ccache" >> ~/.bashrc
+   \`\`\`
+
+4. **Configure and Build**:
+   \`\`\`bash
+   mkdir build && cd build
+   
+   # Set compiler
+   export CC=clang-21
+   export CXX=clang++-21
+   
+   # Configure (Debug build is recommended for development)
+   cmake -D CMAKE_BUILD_TYPE=Debug ..
+   
+   # Build ClickHouse (Ninja handles parallelization automatically)
+   ninja clickhouse
+   \`\`\`
+   *Note: Your first build will take some time. Subsequent builds (even on a brand new server) will be blazing fast because \`ccache\` will pull the cached objects from \`/mnt/dev-volume/ccache\`!*
+
+## 7. C++ IDE Tooling (clangd)
+To get syntax highlighting, auto-completion, and code navigation:
+1. Install the **clangd** extension in standard VS Code (ensure it installs on the remote server side).
+2. When you ran CMake in Option A, it generated a \`compile_commands.json\` file in the \`build/\` directory.
+3. Symlink it to the root of the project so \`clangd\` can find it:
+   \`\`\`bash
+   ln -s build/compile_commands.json .
+   \`\`\`
+4. Reload the IDE window. 
+
+## 8. Cost-Saving Workflow (The "Ephemeral Server" strategy)
+
+When you are done working for the day:
+1. Commit and push any unpushed code just to be safe.
+2. In the Hetzner Cloud Console, **detach the Volume** from your server.
+3. **Delete the server entirely.** (You will no longer be billed for the expensive compute).
+4. You will only be billed pennies for the Volume storage.
+
+When you want to work again:
+1. Spin up a new 32GB Hetzner server.
+2. Attach your existing Volume to the new server.
+3. SSH into the new server, install the prerequisites (you can write a quick bash script to do this in 10 seconds: \`apt update && apt install ...\`).
+4. Mount the volume to \`/mnt/dev-volume\` (do **not** format it!).
+5. Open VS Code, connect to the new IP, start \`agy\`, set \`CCACHE_DIR\`, and run \`ninja clickhouse\`. Thanks to the volume and \`ccache\`, it will resume exactly where you left off!
+
+---
+
+## 9. Quick Reference & Cheatsheet
+
+Here are the important troubleshooting and setup commands we discussed, so you have them in one place!
+
+### Fixing Interrupted Git Submodules
+If you click "Open Folder" while \`git clone --recursive\` is running, your terminal is killed. To finish downloading the submodules:
+\`\`\`bash
+cd /mnt/HC_Volume_106785840/workspace/ClickHouse
+git submodule update --init --recursive
+\`\`\`
+
+### Changing "Origin" to your Personal Fork
+If you accidentally cloned the official repository, you can swap it to point to your GitHub fork without redownloading:
+\`\`\`bash
+# Rename the official remote to 'upstream'
+git remote rename origin upstream
+
+# Add your personal fork as 'origin'
+git remote add origin https://github.com/<YOUR_USERNAME>/ClickHouse.git
+
+# Fetch your fork and link your local master branch to it
+git fetch origin
+git branch --set-upstream-to=origin/master master
+\`\`\`
+
+### Configuring Ccache to use your Volume
+To ensure your massive compile cache survives when you delete your CPX62 server, point it to the volume and give it a max size limit:
+\`\`\`bash
+# Tell ccache where to store the cache
+export CCACHE_DIR=/mnt/HC_Volume_106785840/ccache
+echo "export CCACHE_DIR=/mnt/HC_Volume_106785840/ccache" >> ~/.bashrc
+
+# Tell ccache it is allowed to grow up to 30 GB
+ccache -M 30G
+\`\`\`
+
+### Saving Local RAM on your Mac
+If your Mac's 8GB RAM is running out, make sure you **close the Antigravity Desktop App** and **close Arc Browser tabs**. When using standard VS Code with Remote-SSH, the Antigravity extension runs on the server, so you do not need the heavy desktop app running locally!
+`,C=`---
 title: mishap with git rebase, reflog to rescue
 date: 2024-12-10
 description: lesson on Git and what not to do 
@@ -1413,7 +1608,7 @@ It will show you history of the branches and places it had originated from and h
 ## References
 
 - [Git remote branches](https://git-scm.com/book/en/v2/Git-Branching-Remote-Branches)
-`,S=`---
+`,T=`---
 title: Remapping essential button on Nothing phone 
 date: 2026-03-15
 description: Description of how I remapped Essential button on my nothing phone 
@@ -1511,7 +1706,7 @@ graph TD
     class Shizuku,PM elevated;
     class NothingRecorder target;
 \`\`\`
-`,D=`---
+`,F=`---
 title: Welcome to my blog
 date: 2024-01-20
 description: Introduction to my technical blog and what to expect
@@ -1552,7 +1747,7 @@ This blog is built with:
 - Hosted on GitHub Pages
 
 Feel free to check out the source code on my GitHub!
-`;async function M(){var n;const a=[],e=Object.assign({"/src/content/blogs/about-mudlet.md":l,"/src/content/blogs/adding-frm-parser-part-1.md":h,"/src/content/blogs/building-understanding-mariaDB.md":d,"/src/content/blogs/git-rebase.md":c,"/src/content/blogs/git-worktree-debug.md":u,"/src/content/blogs/gsoc24.md":m,"/src/content/blogs/gsoc25.md":g,"/src/content/blogs/index-java-learning.md":p,"/src/content/blogs/india-foss-2025.md":f,"/src/content/blogs/installing-clickhouse-fixing-a-macos-issue.md":w,"/src/content/blogs/intellij-shortcuts.md":b,"/src/content/blogs/kubecon-cloudnativecon.md":y,"/src/content/blogs/notes-competitive-programming.md":k,"/src/content/blogs/open-source-summit-mumbai-2026.md":I,"/src/content/blogs/outing-near-a-lakehouse.md":v,"/src/content/blogs/support-jetstream-proton.md":_,"/src/content/blogs/switch-button-nothing-phone.md":S,"/src/content/blogs/welcome.md":D});for(const t in e)try{const o=e[t];if(!o||o.trim()===""){console.warn(`Empty blog post file found: ${t}`);continue}const i=(n=t.split("/").pop())==null?void 0:n.replace(".md","");if(i){const s=T(o,i);s&&a.push(s)}}catch(o){console.error(`Error processing blog post ${t}:`,o);continue}return a.sort((t,o)=>new Date(o.date).getTime()-new Date(t.date).getTime())}async function x(){return(await M()).filter(e=>e.visible!==!1)}async function L(a){try{const e=Object.assign({"/src/content/blogs/about-mudlet.md":l,"/src/content/blogs/adding-frm-parser-part-1.md":h,"/src/content/blogs/building-understanding-mariaDB.md":d,"/src/content/blogs/git-rebase.md":c,"/src/content/blogs/git-worktree-debug.md":u,"/src/content/blogs/gsoc24.md":m,"/src/content/blogs/gsoc25.md":g,"/src/content/blogs/index-java-learning.md":p,"/src/content/blogs/india-foss-2025.md":f,"/src/content/blogs/installing-clickhouse-fixing-a-macos-issue.md":w,"/src/content/blogs/intellij-shortcuts.md":b,"/src/content/blogs/kubecon-cloudnativecon.md":y,"/src/content/blogs/notes-competitive-programming.md":k,"/src/content/blogs/open-source-summit-mumbai-2026.md":I,"/src/content/blogs/outing-near-a-lakehouse.md":v,"/src/content/blogs/support-jetstream-proton.md":_,"/src/content/blogs/switch-button-nothing-phone.md":S,"/src/content/blogs/welcome.md":D}),n=`/src/content/blogs/${a}.md`;if(n in e){const t=e[n];return!t||t.trim()===""?(console.warn(`Empty blog post file found: ${n}`),null):T(t,a)}return null}catch(e){return console.error(`Error loading blog post ${a}:`,e),null}}function T(a,e){try{const n=a.split(`---
-`);if(n.length<3)return console.warn(`Invalid frontmatter format in post: ${e}`),null;const t=n[1];if(!t)return console.warn(`Missing frontmatter in post: ${e}`),null;const o=E(t),i=o.title,s=o.date;if(!i||!s)return console.warn(`Missing required frontmatter fields in post: ${e}`),null;const r=o.visible,C=r?r.toLowerCase()==="true":!0,A=o.tags;return{slug:e,title:i,date:s,description:o.description||"",content:n.slice(2).join(`---
-`),visible:C,tags:A}}catch(n){return console.error(`Error parsing blog post ${e}:`,n),null}}function E(a){const e={};try{a.split(`
-`).forEach(n=>{const[t,...o]=n.split(":");if(t&&o.length){const i=t.trim(),s=o.join(":").trim();i&&s&&(i==="tags"?e[i]=s.split(",").map(r=>r.trim()):e[i]=s)}})}catch(n){console.error("Error parsing frontmatter:",n)}return e}export{L as a,x as g};
+`;async function M(){var n;const a=[],e=Object.assign({"/src/content/blogs/about-mudlet.md":l,"/src/content/blogs/adding-frm-parser-part-1.md":d,"/src/content/blogs/building-understanding-mariaDB.md":h,"/src/content/blogs/clickhouse-utf-bom-support.md":c,"/src/content/blogs/git-rebase.md":u,"/src/content/blogs/git-worktree-debug.md":m,"/src/content/blogs/gsoc24.md":g,"/src/content/blogs/gsoc25.md":p,"/src/content/blogs/index-java-learning.md":f,"/src/content/blogs/india-foss-2025.md":w,"/src/content/blogs/installing-clickhouse-fixing-a-macos-issue.md":b,"/src/content/blogs/intellij-shortcuts.md":y,"/src/content/blogs/kubecon-cloudnativecon.md":k,"/src/content/blogs/notes-competitive-programming.md":v,"/src/content/blogs/open-source-summit-mumbai-2026.md":I,"/src/content/blogs/outing-near-a-lakehouse.md":_,"/src/content/blogs/remote-development-setup.md":S,"/src/content/blogs/support-jetstream-proton.md":C,"/src/content/blogs/switch-button-nothing-phone.md":T,"/src/content/blogs/welcome.md":F});for(const t in e)try{const o=e[t];if(!o||o.trim()===""){console.warn(`Empty blog post file found: ${t}`);continue}const i=(n=t.split("/").pop())==null?void 0:n.replace(".md","");if(i){const s=x(o,i);s&&a.push(s)}}catch(o){console.error(`Error processing blog post ${t}:`,o);continue}return a.sort((t,o)=>new Date(o.date).getTime()-new Date(t.date).getTime())}async function R(){return(await M()).filter(e=>e.visible!==!1)}async function B(a){try{const e=Object.assign({"/src/content/blogs/about-mudlet.md":l,"/src/content/blogs/adding-frm-parser-part-1.md":d,"/src/content/blogs/building-understanding-mariaDB.md":h,"/src/content/blogs/clickhouse-utf-bom-support.md":c,"/src/content/blogs/git-rebase.md":u,"/src/content/blogs/git-worktree-debug.md":m,"/src/content/blogs/gsoc24.md":g,"/src/content/blogs/gsoc25.md":p,"/src/content/blogs/index-java-learning.md":f,"/src/content/blogs/india-foss-2025.md":w,"/src/content/blogs/installing-clickhouse-fixing-a-macos-issue.md":b,"/src/content/blogs/intellij-shortcuts.md":y,"/src/content/blogs/kubecon-cloudnativecon.md":k,"/src/content/blogs/notes-competitive-programming.md":v,"/src/content/blogs/open-source-summit-mumbai-2026.md":I,"/src/content/blogs/outing-near-a-lakehouse.md":_,"/src/content/blogs/remote-development-setup.md":S,"/src/content/blogs/support-jetstream-proton.md":C,"/src/content/blogs/switch-button-nothing-phone.md":T,"/src/content/blogs/welcome.md":F}),n=`/src/content/blogs/${a}.md`;if(n in e){const t=e[n];return!t||t.trim()===""?(console.warn(`Empty blog post file found: ${n}`),null):x(t,a)}return null}catch(e){return console.error(`Error loading blog post ${a}:`,e),null}}function x(a,e){try{const n=a.split(`---
+`);if(n.length<3)return console.warn(`Invalid frontmatter format in post: ${e}`),null;const t=n[1];if(!t)return console.warn(`Missing frontmatter in post: ${e}`),null;const o=E(t),i=o.title,s=o.date;if(!i||!s)return console.warn(`Missing required frontmatter fields in post: ${e}`),null;const r=o.visible,D=r?r.toLowerCase()==="true":!0,A=o.tags;return{slug:e,title:i,date:s,description:o.description||"",content:n.slice(2).join(`---
+`),visible:D,tags:A}}catch(n){return console.error(`Error parsing blog post ${e}:`,n),null}}function E(a){const e={};try{a.split(`
+`).forEach(n=>{const[t,...o]=n.split(":");if(t&&o.length){const i=t.trim(),s=o.join(":").trim();i&&s&&(i==="tags"?e[i]=s.split(",").map(r=>r.trim()):e[i]=s)}})}catch(n){console.error("Error parsing frontmatter:",n)}return e}export{B as a,R as g};
