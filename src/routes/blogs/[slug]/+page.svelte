@@ -1,123 +1,105 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { page } from '$app/stores';
-  import { getPost } from '$lib/utils/blog';
-  import type { BlogPost } from '$lib/utils/blog';
+  import type { PageData } from './$types';
   import Markdown from "$lib/components/Markdown.svelte";
   import Giscus from "$lib/components/Giscus.svelte";
 
-  let post: BlogPost | null = null;
-  let loading = true;
-  let error = false;
+  const SITE_URL = 'https://hp77-creator.github.io';
 
-  onMount(async () => {
-    const slug = $page.params.slug;
-    try {
-      post = await getPost(slug);
-      if (!post) {
-        error = true;
-      }
-    } catch (e) {
-      error = true;
-      console.error('Error loading post:', e);
-    } finally {
-      loading = false;
-    }
-  });
+  export let data: PageData;
+
+  $: post = data.post;
+  $: postUrl = `${SITE_URL}/blogs/${post.slug}`;
+  $: pageTitle = `${post.title} | hp77's Blog`;
+  $: ogImage = post.image
+    ? post.image.startsWith('http')
+      ? post.image
+      : `${SITE_URL}${post.image.startsWith('/') ? '' : '/'}${post.image}`
+    : undefined;
 
   // Generate structured data for the blog post
-  $: structuredData = post ? {
+  $: structuredData = {
     '@context': 'https://schema.org',
     '@type': 'BlogPosting',
     'headline': post.title,
     'description': post.description,
     'datePublished': post.date,
     'dateModified': post.date,
+    ...(ogImage ? { 'image': ogImage } : {}),
     'author': {
       '@type': 'Person',
       'name': 'Himanshu Pandey'
     },
     'mainEntityOfPage': {
       '@type': 'WebPage',
-      '@id': $page.url.href
+      '@id': postUrl
     }
-  } : null;
+  };
+  $: jsonLdTag = `<script type="application/ld+json">${JSON.stringify(structuredData).replace(/</g, '\\u003c')}<\/script>`;
 </script>
 
 <svelte:head>
-  {#if post}
-    <title>{post.title} | hp77's Blog</title>
-    <meta name="description" content={post.description} />
-    
-    <!-- Open Graph / Facebook -->
-    <meta property="og:type" content="article" />
-    <meta property="og:title" content={`${post.title} | hp77's Blog`} />
-    <meta property="og:description" content={post.description} />
-    <meta property="og:url" content={$page.url.href} />
-    <meta property="og:site_name" content="hp77's Blog" />
-    <meta property="article:published_time" content={post.date} />
-    <meta property="article:author" content="Himanshu Pandey" />
-    {#if post.tags}
-      {#each post.tags as tag}
-        <meta property="article:tag" content={tag} />
-      {/each}
-    {/if}
-    
-    <!-- Twitter -->
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:site" content="@theboycalledhp" />
-    <meta name="twitter:creator" content="@theboycalledhp" />
-    <meta name="twitter:title" content={`${post.title} | hp77's Blog`} />
-    <meta name="twitter:description" content={post.description} />
-    
-    <!-- Additional Meta Tags -->
-    <link rel="canonical" href={$page.url.href} />
-    
-    {#if structuredData}
-      <script type="application/ld+json">
-        {JSON.stringify(structuredData)}
-      </script>
-    {/if}
+  <title>{pageTitle}</title>
+  <meta name="title" content={pageTitle} />
+  <meta name="description" content={post.description} />
+
+  <!-- Open Graph / Facebook / LinkedIn -->
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content={pageTitle} />
+  <meta property="og:description" content={post.description} />
+  <meta property="og:url" content={postUrl} />
+  <meta property="og:site_name" content="hp77's Blog" />
+  {#if ogImage}
+    <meta property="og:image" content={ogImage} />
   {/if}
+  <meta property="article:published_time" content={post.date} />
+  <meta property="article:author" content="Himanshu Pandey" />
+  {#if post.tags}
+    {#each post.tags as tag}
+      <meta property="article:tag" content={tag} />
+    {/each}
+  {/if}
+
+  <!-- Twitter -->
+  <meta name="twitter:card" content={ogImage ? 'summary_large_image' : 'summary'} />
+  <meta name="twitter:site" content="@theboycalledhp" />
+  <meta name="twitter:creator" content="@theboycalledhp" />
+  <meta name="twitter:title" content={pageTitle} />
+  <meta name="twitter:description" content={post.description} />
+  {#if ogImage}
+    <meta name="twitter:image" content={ogImage} />
+  {/if}
+
+  <!-- Additional Meta Tags -->
+  <link rel="canonical" href={postUrl} />
+
+  {@html jsonLdTag}
 </svelte:head>
 
-{#if loading}
-  <div class="layout-md py-8">
-    <p class="text-neutral-600">Loading post...</p>
+<article class="layout-md py-8" itemscope itemtype="https://schema.org/BlogPosting">
+  <header class="mb-8">
+    <h1 class="text-3xl font-bold mb-4" itemprop="headline">{post.title}</h1>
+    <time datetime={post.date} itemprop="datePublished" class="text-neutral-500">
+      {new Date(post.date).toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric'
+      })}
+    </time>
+    {#if post.description}
+      <p class="text-neutral-600 mt-2" itemprop="description">{post.description}</p>
+    {/if}
+  </header>
+
+  <div class="prose prose-neutral max-w-none prose-headings:font-semibold prose-a:text-blue-600" itemprop="articleBody">
+    <Markdown source={post.content} />
   </div>
-{:else if error || !post}
-  <div class="layout-md py-8">
-    <h1 class="text-2xl font-bold text-red-600 mb-4">Post Not Found</h1>
-    <p class="text-neutral-600 mb-4">Sorry, the blog post you're looking for doesn't exist.</p>
+
+  <Giscus />
+
+  <footer class="mt-12 pt-8 border-t border-neutral-200">
     <a href="/blogs" class="text-blue-600 hover:underline">← Back to all posts</a>
-  </div>
-{:else}
-  <article class="layout-md py-8" itemscope itemtype="https://schema.org/BlogPosting">
-    <header class="mb-8">
-      <h1 class="text-3xl font-bold mb-4" itemprop="headline">{post.title}</h1>
-      <time datetime={post.date} itemprop="datePublished" class="text-neutral-500">
-        {new Date(post.date).toLocaleDateString('en-US', {
-          year: 'numeric',
-          month: 'long',
-          day: 'numeric'
-        })}
-      </time>
-      {#if post.description}
-        <p class="text-neutral-600 mt-2" itemprop="description">{post.description}</p>
-      {/if}
-    </header>
-
-    <div class="prose prose-neutral max-w-none prose-headings:font-semibold prose-a:text-blue-600" itemprop="articleBody">
-      <Markdown source={post.content} />
-    </div>
-
-    <Giscus />
-
-    <footer class="mt-12 pt-8 border-t border-neutral-200">
-      <a href="/blogs" class="text-blue-600 hover:underline">← Back to all posts</a>
-    </footer>
-  </article>
-{/if}
+  </footer>
+</article>
 
 <style>
   :global(.prose) {

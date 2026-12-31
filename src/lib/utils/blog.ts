@@ -6,6 +6,7 @@ export interface BlogPost {
   content: string;
   visible: boolean;
   tags?: string[]; // Optional array of tags
+  image?: string; // Optional cover/OG image URL (falls back to first image in post)
 }
 
 export async function getAllPosts(): Promise<BlogPost[]> {
@@ -100,19 +101,31 @@ function parseMarkdownPost(content: string, slug: string): BlogPost | null {
     // Get tags if present
     const tags = metadata.tags as string[] | undefined;
 
+    const body = parts.slice(2).join('---\n'); // Join the rest of the content
+
+    // Use explicit image frontmatter, or fall back to the first inline markdown image
+    const explicitImage = metadata.image as string | undefined;
+    const image = explicitImage || extractFirstImage(body);
+
     return {
       slug,
       title,
       date,
       description: (metadata.description as string) || '',
-      content: parts.slice(2).join('---\n'), // Join the rest of the content
+      content: body,
       visible,
-      tags
+      tags,
+      image
     };
   } catch (error) {
     console.error(`Error parsing blog post ${slug}:`, error);
     return null;
   }
+}
+
+function extractFirstImage(markdown: string): string | undefined {
+  const match = markdown.match(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/);
+  return match ? match[1] : undefined;
 }
 
 function parseFrontmatter(frontmatter: string): Record<string, string | string[]> {

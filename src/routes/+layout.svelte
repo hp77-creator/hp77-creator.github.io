@@ -20,10 +20,12 @@
   // Default metadata
   let title = "hp77";
   let description = "Software Engineer | Open Source Enthusiast";
-  
+  let isBlogPost = false;
+
   // Update metadata based on route
   $: {
     const path = $page.url.pathname;
+    isBlogPost = $page.route.id === '/blogs/[slug]';
     if (path === '/') {
       title = "hp77 | Portfolio";
       description = "Software Engineer | Open Source Enthusiast";
@@ -33,17 +35,26 @@
     } else if (path === '/resume') {
       title = "hp77 | Resume";
       description = "My professional experience and skills";
+    } else {
+      title = "hp77";
+      description = "Software Engineer | Open Source Enthusiast";
     }
   }
 </script>
 
 <svelte:head>
-  <title>{title}</title>
-  <meta name="description" content={description} />
-  <meta property="og:title" content={title} />
-  <meta property="og:description" content={description} />
-  <meta name="twitter:title" content={title} />
-  <meta name="twitter:description" content={description} />
+  {#if !isBlogPost}
+    <title>{title}</title>
+    <meta name="title" content={title} />
+    <meta name="description" content={description} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <link rel="canonical" href={`https://hp77-creator.github.io${$page.url.pathname}`} />
+  {/if}
 </svelte:head>
 
 <Header />
