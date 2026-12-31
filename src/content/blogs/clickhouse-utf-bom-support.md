@@ -1,7 +1,7 @@
 ---
 title: Supporting UTF-16/32 in ClickHouse
 date: 2026-12-31
-description: Year long journey on adding support to load CSV which are encoded other than UTF-8
+description: A year-long ClickHouse PR to support UTF-16/32 files, and the 6 sneaky buffer, streaming, and accounting bugs along the way
 visible: true
 tags: database, clickhouse, cpp
 ---
@@ -10,11 +10,11 @@ tags: database, clickhouse, cpp
 
 I picked [this issue](https://github.com/ClickHouse/ClickHouse/issues/6476) after my PR for adding `conv` function was merged in ClickHouse. 
 I was really excited to continue the journey of contribution in ClickHouse.
-Little did I know that it will take me more than a year to bring this issue to closure.
+Little did I know that it will take me more than a year to bring it to closure.
 Today my [PR](https://github.com/ClickHouse/ClickHouse/pull/89360) is merged in the codebase and I thought I will write about the process and what I learnt during this journey.
 
 
-## Issue detail
+# Issue detail
 
 This was a Github issue created by Alexey Milovidov himself to add support for UTF-16 in ClickHouse.
 If you ever tried to use a CSV/TSV file with an encoding other than UTF-8 in ClickHouse, you would see something like the following:
@@ -24,7 +24,7 @@ If you ever tried to use a CSV/TSV file with an encoding other than UTF-8 in Cli
 It is a nice feature to have so people can load files encoded in something other than UTF-8 without converting them first at their end.
 
 
-### Aside on Unicode
+## Aside on Unicode
 
 Before going into the approach and implementation, I want to briefly gloss over Unicode and its significance.
 
@@ -72,7 +72,7 @@ For example, `😀` (`U+1F600`) is stored in UTF-16 as `0xD83D` followed by `0xD
 We saw how Unicode is represented in files but how does ClickHouse read them is something we should familiarize with before moving to seeing the fix.
 
 
-### How files are read in ClickHouse
+## How files are read in ClickHouse
 
 Any file when you pass in a query like following:
 
@@ -125,7 +125,7 @@ If the file was UTF-8 (with or without a BOM), everything worked.
  If it was UTF-16 or UTF-32, `skipBOMIfExists` didn't match `\xEF\xBB\xBF`, and the CSV parser tried to read raw bytes like `0xFF 0xFE 0x69 0x00 ...` straight as column names and values which resulted in error.
 
 
-## Approach
+# Approach
 
 Instead of putting the logic of identifying BOM in every text parser (`CSV`, `TSV`, `JSONEachRow`, `CustomSeparated`, etc.),
 I pushed encoding detection and conversion down into a new `ReadBuffer` wrapper called `UTFConvertingReadBuffer`,
@@ -150,7 +150,7 @@ flowchart LR
 
 The parsers themselves don't even have to know the input wasn't UTF-8.
 
-#### How `UTFConvertingReadBuffer` works
+## How `UTFConvertingReadBuffer` works
 
 On the very first read (`nextImpl`), `UTFConvertingReadBuffer` calls `detectBOM` to peek at up to the first 4 bytes.
 
@@ -166,7 +166,7 @@ For UTF-16 and UTF-32 files, it decodes chunks on the fly into an internal UTF-8
  If a surrogate pair or a multi-byte code unit gets cut off at the end of a buffer, it saves the leftover state in `pending_high_surrogate` or `pending_bytes` and finishes it on the next read.
 Invalid byte sequences are controlled by a second setting, `input_format_utf_replace_invalid_sequences` (default `true`, which replaces them with `U+FFFD`).
 
-#### Central wiring in `FormatFactory`
+## Central wiring in `FormatFactory`
 
 Also this BOM detection shouldn't be implemented for all Parsers,
  so I put field inside each parser if whether to detect BOM or not in this File format.
@@ -176,7 +176,7 @@ Both `FormatFactory::getSchemaReader` and `FormatFactory::getInputImpl` simply c
 
 With explicit marking, this covers `CSV`, `TSV`, `CustomSeparated`, and the `JSON` family, along with `TSKV`, `LineAsString`, `Regexp`, `Template`, `TemplateIgnoreSpaces`, `MySQLDump`, `Form`, `HiveText`, `Freeform`, and `GeoJSON`.
 
-#### An example of how it works now
+## An example of how it works now
 
 Take a `UTF-16LE` CSV file created in Python:
 
@@ -214,7 +214,7 @@ stops immediately, rewinds 1 byte, hands back the original buffer zero-copy, and
 UTF-8 pays basically no overhead.
 
 
-## Issues
+# Issues
 
 Although the approach was clear from the start, it took me more than a year to
 get my PR merged. There were so many intricacies which only crept up when I ran the
@@ -274,7 +274,7 @@ Here are some of them:
 6. **Windows macro clashes**
    Near the end, classic platform quirks showed up too: constant names like `HIGH_SURROGATE_START` collided with macros in `winnls.h` on Windows, so they got renamed with a `UTF16_` prefix.
 
-## Closing thoughts
+# Closing thoughts
 
 This particular PR took me more than a year to get it merged. In the process, I learnt a lot about encodings and how those should be handled, ClickHouse's handling of different files, and asynchronous insertions in ClickHouse. It also kind of
 made me think that this is the second time that I am working on a
@@ -293,7 +293,7 @@ To many more contributions...
 
 ---
 
-## References
+# References
 
 1. [The Absolute Minimum Every Software Developer Absolutely, Positively Needs To Know About Unicode](https://www.joelonsoftware.com/2003/10/01/the-absolute-minimum-every-software-developer-absolutely-positively-needs-to-know-about-unicode/)
 2. https://stackoverflow.com/questions/2223882/whats-the-difference-between-utf-8-and-utf-8-with-bom
